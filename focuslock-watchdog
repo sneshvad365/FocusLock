@@ -1,0 +1,27 @@
+#!/bin/sh
+# focuslock-watchdog — runs as root from a LaunchDaemon (it can't be stopped without an admin password).
+# While a lock is running it keeps FocusLock open in the logged-in user's session (reopening it if it is
+# stopped, force-quit, or after a restart / log-out) and keeps the website block on.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+HELPER=/usr/local/libexec/focuslock-helper
+APP="/Library/Application Support/FocusLock/FocusLock.app"
+
+while true; do
+  if "$HELPER" status >/dev/null 2>&1; then
+    "$HELPER" sync
+    U=$(stat -f %Su /dev/console)
+    case "$U" in
+      root|loginwindow|_mbsetupuser|"") ;;
+      *)
+        ID=$(id -u "$U" 2>/dev/null)
+        if [ -n "$ID" ] && ! pgrep -u "$ID" -x FocusLock >/dev/null; then
+          launchctl asuser "$ID" sudo -u "$U" /usr/bin/open "$APP"
+          sleep 5
+        fi
+        ;;
+    esac
+  else
+    "$HELPER" sync
+  fi
+  sleep 2
+done

@@ -1,0 +1,152 @@
+#!/bin/sh
+# focuslock-helper — runs as root (via sudo from FocusLock, or from the watchdog).
+# Holds the lock state where only an admin can change it, and controls the website block.
+#
+#   lock     start a lock. stdin: 4 lines — app path, sha256 of code, deadline (epoch, 0 = none), session folder.
+#            Refused while a lock is already running.
+#   unlock   end the lock. stdin: the code. Only works with the right code (or after the deadline).
+#   status   exit 0 and print target/deadline/session if a lock is running, else exit 1.
+#   sync     make the website block and the DNS filter match the lock state.
+#
+# Your user may run this without a password, so nothing here can end a lock without the code.
+# To change the blocked sites, edit DOMAINS and run install-focuslock.sh again.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+DIR="/Library/Application Support/FocusLock"
+STATE="$DIR/lock.state"
+HOSTS=/etc/hosts
+MARK_BEGIN="# FocusLock BEGIN"
+MARK_END="# FocusLock END"
+
+DOMAINS="
+youtube.com www.youtube.com m.youtube.com music.youtube.com youtu.be
+youtube-nocookie.com www.youtube-nocookie.com youtubei.googleapis.com
+i.ytimg.com s.ytimg.com yt3.ggpht.com
+poki.com www.poki.com games.poki.com poki-gdn.com game-cdn.poki.com
+crazygames.com www.crazygames.com coolmathgames.com www.coolmathgames.com
+miniclip.com www.miniclip.com y8.com www.y8.com friv.com www.friv.com
+kizi.com www.kizi.com now.gg www.now.gg coolfunh5.cc www.coolfunh5.cc
+roblox.com www.roblox.com twitch.tv www.twitch.tv
+tiktok.com www.tiktok.com netflix.com www.netflix.com
+"
+
+get() { [ -f "$STATE" ] && sed -n "s/^$1=//p" "$STATE" | head -1; }
+
+sites() {  # sites on|off
+  tmp=$(mktemp) || return 1
+  sed "/^$MARK_BEGIN\$/,/^$MARK_END\$/d" "$HOSTS" > "$tmp"
+  if [ "$1" = on ]; then
+    [ -n "$(tail -c1 "$tmp")" ] && echo >> "$tmp"
+    { echo "$MARK_BEGIN"; for d in $DOMAINS; do echo "0.0.0.0 $d"; echo ":: $d"; done; echo "$MARK_END"; } >> "$tmp"
+  fi
+  cat "$tmp" > "$HOSTS"
+  rm -f "$tmp"
+  dscacheutil -flushcache
+  killall -HUP mDNSResponder 2>/dev/null || true
+}
+
+active() {  # is a lock running? (clears it once its deadline has passed)
+  [ -f "$STATE" ] || return 1
+  dl=$(get deadline)
+  if [ -n "$dl" ] && [ "$dl" != 0 ] && [ "$(date +%s)" -ge "$dl" ]; then
+    rm -f "$STATE"
+    return 1
+  fi
+  return 0
+}
+
+blocked() { grep -q "^$MARK_BEGIN\$" "$HOSTS"; }
+
+# --- DNS filter: during a lock every network service uses 127.0.0.1 (focuslock-dns), which only
+# lets ChatGPT/OpenAI and Apple names resolve. Original settings are saved and put back afterwards.
+DNSBACK="$DIR/dns.backup"
+DNSUP="$DIR/dns.upstream"
+TAB=$(printf '\t')
+
+flush_dns() { dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null || true; }
+filter_running() { pgrep -f "/usr/local/libexec/focuslock-dns" >/dev/null; }
+services() { networksetup -listallnetworkservices | tail -n +2 | sed 's/^\*//'; }
+
+dns_on() {
+  [ -f "$DNSBACK" ] && return 0
+  # Remember the resolvers in use now, so the filter can forward allowed names to them.
+  scutil --dns | awk '/nameserver\[[0-9]+\]/{print $3}' | grep -v '^127\.' | grep -v '^::1$' \
+    | awk '!seen[$0]++' > "$DNSUP.tmp"
+  [ -s "$DNSUP.tmp" ] || printf '1.1.1.1\n8.8.8.8\n' > "$DNSUP.tmp"
+  mv "$DNSUP.tmp" "$DNSUP"
+  : > "$DNSBACK.tmp"
+  services | while IFS= read -r svc; do
+    cur=$(networksetup -getdnsservers "$svc" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+    case "$cur" in *"aren't any"*|"") cur=Empty ;; esac
+    printf '%s\t%s\n' "$svc" "$cur" >> "$DNSBACK.tmp"
+  done
+  mv "$DNSBACK.tmp" "$DNSBACK"
+  services | while IFS= read -r svc; do networksetup -setdnsservers "$svc" 127.0.0.1 2>/dev/null; done
+  flush_dns
+}
+
+dns_off() {
+  [ -f "$DNSBACK" ] || return 0
+  while IFS="$TAB" read -r svc servers; do
+    [ -n "$svc" ] || continue
+    # shellcheck disable=SC2086  (servers is a space-separated list, or "Empty")
+    networksetup -setdnsservers "$svc" ${servers:-Empty} 2>/dev/null
+  done < "$DNSBACK"
+  rm -f "$DNSBACK"
+  flush_dns
+}
+
+case "${1:-}" in
+  lock)
+    if active; then echo "A lock is already running" >&2; exit 3; fi
+    IFS= read -r target || exit 2
+    IFS= read -r hash || exit 2
+    IFS= read -r deadline || exit 2
+    IFS= read -r session || exit 2
+    case "$target" in /*.app) ;; *) exit 2 ;; esac
+    [ -d "$target" ] || exit 2
+    echo "$hash" | grep -Eq '^[0-9a-f]{64}$' || exit 2
+    echo "$deadline" | grep -Eq '^[0-9]{1,12}$' || exit 2
+    user=${SUDO_USER:-}
+    [ -n "$user" ] || exit 2
+    case "$session" in "/Users/$user/Movies/FocusLock/"*) ;; *) exit 2 ;; esac
+    mkdir -p "$DIR"
+    umask 077
+    printf 'target=%s\nhash=%s\ndeadline=%s\nsession=%s\n' "$target" "$hash" "$deadline" "$session" > "$STATE.tmp" \
+      && mv "$STATE.tmp" "$STATE" || exit 1
+    sites on
+    filter_running && dns_on
+    ;;
+  unlock)
+    if ! active; then blocked && sites off; dns_off; exit 0; fi
+    IFS= read -r code || code=""
+    h=$(printf '%s' "$code" | shasum -a 256 | cut -d' ' -f1)
+    if [ "$h" = "$(get hash)" ]; then
+      rm -f "$STATE"
+      sites off
+      dns_off
+      exit 0
+    fi
+    sleep 2   # slows down guessing
+    exit 1
+    ;;
+  status)
+    active || exit 1
+    printf 'target=%s\ndeadline=%s\nsession=%s\n' "$(get target)" "$(get deadline)" "$(get session)"
+    ;;
+  sync)
+    if active; then
+      blocked || sites on
+      # Only send DNS to the filter while it is running; otherwise the internet would stop entirely.
+      if filter_running; then dns_on; else dns_off; fi
+    else
+      blocked && sites off
+      dns_off
+    fi
+    exit 0
+    ;;
+  *)
+    echo "usage: $0 lock|unlock|status|sync" >&2
+    exit 2
+    ;;
+esac

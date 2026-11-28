@@ -1,0 +1,187 @@
+#!/usr/bin/python3 -I
+# focuslock-dns — FocusLock's website filter. Runs as root from a LaunchDaemon on 127.0.0.1:53.
+#
+# While a lock is running, the helper points the Mac's DNS here, and only names under ALLOW
+# resolve: every other website gets "no such domain" and can't load (in ChatGPT's built-in
+# browser or anywhere else). ChatGPT's own web search still works, because it runs on OpenAI's
+# servers. Without a lock, everything is forwarded unchanged.
+# Blocked lookups are logged to /Library/Logs/FocusLock-dns.log.
+import os
+import socket
+import socketserver
+import struct
+import threading
+import time
+
+DIR = os.environ.get("FOCUSLOCK_DIR", "/Library/Application Support/FocusLock")
+STATE = DIR + "/lock.state"
+UPSTREAM = DIR + "/dns.upstream"
+LOG = os.environ.get("FOCUSLOCK_DNS_LOG", "/Library/Logs/FocusLock-dns.log")
+PORT = int(os.environ.get("FOCUSLOCK_DNS_PORT", "53"))
+
+# Names allowed during a lock (each also allows its subdomains).
+ALLOW = (
+    # ChatGPT / OpenAI — https://help.openai.com/en/articles/9247338
+    "chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "openaiapi.com",
+    # services the ChatGPT app uses (login checks, feature flags, crash reports, help, voice)
+    "challenges.cloudflare.com", "cloudflareinsights.com", "workos.com", "auth0.com",
+    "statsig.com", "statsigapi.net", "featuregates.org", "featureassets.org", "prodregistryv2.org",
+    "sentry.io", "intercom.io", "intercomcdn.com", "intercomassets.com", "livekit.cloud",
+    # macOS itself (time, iCloud, push notifications, certificates)
+    "apple.com", "icloud.com", "apple-dns.net", "aaplimg.com", "cdn-apple.com", "mzstatic.com",
+    "apple-cloudkit.com", "icloud-content.com", "digicert.com", "letsencrypt.org", "lencr.org",
+    # local network
+    "local", "arpa", "localhost",
+)
+
+_lock_cache = [0.0, False]
+_up_cache = [0.0, ["1.1.1.1"]]
+_logged = {}
+_log_lock = threading.Lock()
+
+
+def locked():
+    now = time.time()
+    if now - _lock_cache[0] < 1:
+        return _lock_cache[1]
+    active = False
+    try:
+        with open(STATE) as f:
+            deadline = 0
+            for line in f:
+                if line.startswith("deadline="):
+                    deadline = int(line.split("=", 1)[1].strip() or 0)
+            active = deadline == 0 or now < deadline
+    except (OSError, ValueError):
+        active = False
+    _lock_cache[:] = [now, active]
+    return active
+
+
+def upstreams():
+    now = time.time()
+    if now - _up_cache[0] < 5:
+        return _up_cache[1]
+    servers = []
+    try:
+        with open(UPSTREAM) as f:
+            servers = [l.strip() for l in f if l.strip() and not l.startswith("127.") and l.strip() != "::1"]
+    except OSError:
+        pass
+    _up_cache[:] = [now, servers or ["1.1.1.1", "8.8.8.8"]]
+    return _up_cache[1]
+
+
+def allowed(name):
+    return any(name == d or name.endswith("." + d) for d in ALLOW)
+
+
+def question(msg):
+    """Returns (name, end_of_question) or (None, None)."""
+    try:
+        i, labels = 12, []
+        while True:
+            n = msg[i]
+            if n == 0:
+                i += 1
+                break
+            if n & 0xC0:
+                return None, None
+            labels.append(msg[i + 1:i + 1 + n].decode("ascii", "replace"))
+            i += 1 + n
+        return ".".join(labels).lower().rstrip("."), i + 4
+    except IndexError:
+        return None, None
+
+
+def nxdomain(msg, end):
+    qflags = struct.unpack(">H", msg[2:4])[0]
+    flags = 0x8000 | (qflags & 0x7900) | 0x0080 | 3   # response, same opcode/RD, RA, NXDOMAIN
+    return msg[:2] + struct.pack(">HHHHH", flags, 1, 0, 0, 0) + msg[12:end]
+
+
+def log_blocked(name):
+    now = time.time()
+    with _log_lock:
+        if now - _logged.get(name, 0) < 60:
+            return
+        _logged[name] = now
+        try:
+            with open(LOG, "a") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + " blocked " + name + "\n")
+        except OSError:
+            pass
+
+
+def forward(msg, tcp):
+    for server in upstreams():
+        family = socket.AF_INET6 if ":" in server else socket.AF_INET
+        try:
+            if tcp:
+                with socket.create_connection((server, 53), timeout=3) as s:
+                    s.sendall(struct.pack(">H", len(msg)) + msg)
+                    size = struct.unpack(">H", recv_exact(s, 2))[0]
+                    return recv_exact(s, size)
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.settimeout(2)
+                s.sendto(msg, (server, 53))
+                return s.recv(65535)
+        except (OSError, struct.error):
+            continue
+    return None
+
+
+def answer(msg, tcp):
+    name, end = question(msg)
+    if name is not None and locked() and not allowed(name):
+        log_blocked(name)
+        return nxdomain(msg, end)
+    return forward(msg, tcp)
+
+
+def recv_exact(s, n):
+    data = b""
+    while len(data) < n:
+        chunk = s.recv(n - len(data))
+        if not chunk:
+            raise OSError("closed")
+        data += chunk
+    return data
+
+
+class UDPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        msg, sock = self.request
+        resp = answer(msg, tcp=False)
+        if resp:
+            sock.sendto(resp, self.client_address)
+
+
+class TCPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(5)
+        try:
+            while True:
+                size = struct.unpack(">H", recv_exact(self.request, 2))[0]
+                resp = answer(recv_exact(self.request, size), tcp=True)
+                if not resp:
+                    return
+                self.request.sendall(struct.pack(">H", len(resp)) + resp)
+        except (OSError, struct.error):
+            return
+
+
+class UDPServer(socketserver.ThreadingMixIn, socketserver.UDPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class TCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+if __name__ == "__main__":
+    tcp = TCPServer(("127.0.0.1", PORT), TCPHandler)
+    threading.Thread(target=tcp.serve_forever, daemon=True).start()
+    UDPServer(("127.0.0.1", PORT), UDPHandler).serve_forever()
